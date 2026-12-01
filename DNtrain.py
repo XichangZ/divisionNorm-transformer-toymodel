@@ -4,7 +4,7 @@ import tokenizer
 from DNmodel import nanoModel, SignedDivNorm
 from ckptio import save_ckpt
 
-SEED = 547844       
+SEED = 547338       
 ARM  = 'A2'     
 RANK  = 16
 STEPS = 7001
@@ -37,7 +37,7 @@ train_data, val_data = data[:n], data[n:]
 block_size = 256
 batch_size = 64
 n_embd = 384
-hidden_size = n_embd * 4
+hidden_size = 1536
 num_heads = 8
 n_layer = 6
 dropout = 0.3

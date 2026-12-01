@@ -6,7 +6,7 @@ from torch.nn import functional as F
 #DN实现
 class SignedDivNorm(nn.Module):
     def __init__(self, n_embd, k_size=16, power=2.0, eps=1.0,
-                 beta_init=-1.0, rank=16):
+                 beta_init=-0.5, rank=16):
         super().__init__()
         self.k_size, self.power, self.eps, self.rank = k_size, power, eps, rank
 
@@ -24,7 +24,7 @@ class SignedDivNorm(nn.Module):
 
     def forward(self, x):
         B, T, C = x.shape
-        h = (x - x.mean(dim=-1, keepdim=True)).transpose(1, 2)     # (B,C,T)
+        h = x .transpose(1, 2)     # (B,C,T)
         e = h * h
 
         D = self.conv(e)[..., :T] + self.beta.view(1, C, 1)
@@ -78,10 +78,11 @@ class FeedForward(nn.Module):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(n_embd,hidden_size),
-            SignedDivNorm(hidden_size, rank=rank),
+            nn.GELU(),
             nn.Linear(hidden_size,n_embd),
-            
+            SignedDivNorm(n_embd, rank=rank),
             nn.Dropout(dropout)
+
         )
     def forward(self,x):
         return self.net(x)
@@ -93,12 +94,12 @@ class Block(nn.Module):
         head_size = n_embd // num_heads
         self.sa = MultiHeadAttention(num_heads,head_size,n_embd,dropout,block_size)
         self.ffn = FeedForward(n_embd,hidden_size,dropout,rank)
-        #self.dn = SignedDivNorm(n_embd, rank=rank)
+        self.dn = SignedDivNorm(n_embd, rank=rank)
         self.ln1 = nn.LayerNorm(n_embd)
-        #self.ln2 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
     def forward(self,x):
         x = self.sa(self.ln1(x) ) + x
-        x = self.ffn(x) + x
+        x = self.ffn(self.ln2(x)) + x
         return x
 #model
 class nanoModel(nn.Module):
