@@ -17,7 +17,6 @@ class SignedDivNorm(nn.Module):
         self.conv.weight.data.copy_(w)
 
         self.beta = nn.Parameter(torch.full((n_embd,), beta_init))
-
         if rank > 0:
             self.U = nn.Parameter(torch.randn(n_embd, rank) * 0.02)
             self.V = nn.Parameter(torch.zeros(n_embd, rank))
@@ -26,8 +25,7 @@ class SignedDivNorm(nn.Module):
         B, T, C = x.shape
         h = x .transpose(1, 2)     # (B,C,T)
         e = h * h
-
-        D = self.conv(e)[..., :T] + self.beta.view(1, C, 1)
+        D = self.conv(e)[..., :T] + self.beta.to(e.dtype).view(1, C, 1)
         if self.rank > 0:
             D = D + ((e.transpose(1, 2) @ self.V) @ self.U.T).transpose(1, 2)
 
@@ -35,66 +33,75 @@ class SignedDivNorm(nn.Module):
         return (h * g).transpose(1, 2)
         
 
-#定义单头
-class Head(nn.Module):
-    def __init__(self, head_size,n_embd,block_size,dropout):
-        super().__init__()
-        self.heads_size = head_size
-        self.key = nn.Linear(n_embd,head_size,bias = False)
-        self.query = nn.Linear(n_embd,head_size,bias = False)
-        self.value = nn.Linear(n_embd,head_size,bias = False)
-        self.register_buffer('tril',torch.tril(torch.ones(block_size,block_size)),persistent=False)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self,x):
-        B,T,C = x.shape
-        k = self.key(x)
-        q = self.query(x)
-        v = self.value(x)
-        wei = q @ k.transpose(-2,-1) / (self.heads_size**0.5)
-        wei = wei.masked_fill(self.tril[:T,:T] == 0,float('-inf'))
-        wei = F.softmax(wei,dim=-1)
-        wei = self.dropout(wei)
-        attention = wei @ v
-        return attention
 
 #多头
 class MultiHeadAttention(nn.Module):
     
-    def __init__(self,num_heads,heads_size,n_embd,dropout,block_size):
+    def __init__(self,num_heads,n_embd,head_size,dropout):
         super().__init__()
-        self.heads = nn.ModuleList([Head(heads_size,n_embd,block_size,dropout) for _ in range(num_heads)])
-        self.proj = nn.Linear(n_embd,n_embd)
-        self.dropout = nn.Dropout(dropout)
-    
+        self.num_heads = num_heads
+        self.qkv = nn.Linear(n_embd,n_embd*3,bias=False)
+        self.n_embd = n_embd
+        self.head_size = head_size
+        self.dropout_p = dropout
+        self.proj = nn.Linear(n_embd,n_embd,bias=False)
+        self.dropout  = nn.Dropout(dropout)
+
     def forward(self,x):
-        out =  torch.cat([h(x) for h in self.heads],dim=-1)
-        out = self.dropout(self.proj(out))
-        return out 
+        B,T,C = x.shape
+        heads = self.qkv(x)
+        q,k,v = torch.split(heads,self.n_embd,dim=-1)
+        q = q.view(B,T,self.num_heads,self.head_size).transpose(1,2)
+        k = k.view(B,T,self.num_heads,self.head_size).transpose(1,2)
+        v = v.view(B,T,self.num_heads,self.head_size).transpose(1,2)
+        out = F.scaled_dot_product_attention(
+            q,k,v,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            is_causal=True
+        )
+        out = out.transpose(1,2).contiguous().view(B,T,C)
+        return self.dropout(self.proj(out))
 
 #FFN
 class FeedForward(nn.Module):
-    def __init__(self, n_embd,hidden_size,dropout,rank=8):
+    def __init__(self, n_embd, hidden_size, dropout, rank=16, dn_pos='out'):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(n_embd,hidden_size),
-            nn.GELU(),
-            nn.Linear(hidden_size,n_embd),
-            SignedDivNorm(n_embd, rank=rank),
-            nn.Dropout(dropout)
+        if dn_pos == 'none':
+            layers = [
+                nn.Linear(n_embd, hidden_size),
+                nn.GELU(),
+                nn.Linear(hidden_size, n_embd),
+                nn.Dropout(dropout),
+            ]
+        elif dn_pos == 'out':
+            layers = [
+                nn.Linear(n_embd, hidden_size),
+                nn.GELU(),
+                nn.Linear(hidden_size, n_embd),
+                SignedDivNorm(n_embd, rank=rank),
+                nn.Dropout(dropout),
+            ]
+        elif dn_pos == 'mid':
+            layers = [
+                nn.Linear(n_embd, hidden_size),
+                SignedDivNorm(hidden_size, rank=rank),
+                nn.Linear(hidden_size, n_embd),
+                nn.Dropout(dropout),
+            ]
+        else:
+            raise ValueError(f"Unknown dn_pos: {dn_pos}")
+        self.net = nn.Sequential(*layers)
 
-        )
     def forward(self,x):
         return self.net(x)
 
 #完整Transformer解码器
 class Block(nn.Module):
-    def __init__(self, n_embd,num_heads,hidden_size,dropout,block_size,rank=8):
+    def __init__(self, n_embd, num_heads, hidden_size, dropout, block_size, rank=16, dn_pos='out'):
         super().__init__()
         head_size = n_embd // num_heads
-        self.sa = MultiHeadAttention(num_heads,head_size,n_embd,dropout,block_size)
-        self.ffn = FeedForward(n_embd,hidden_size,dropout,rank)
-        self.dn = SignedDivNorm(n_embd, rank=rank)
+        self.sa = MultiHeadAttention(num_heads,n_embd,head_size,dropout)
+        self.ffn = FeedForward(n_embd, hidden_size, dropout, rank=rank, dn_pos=dn_pos)
         self.ln1 = nn.LayerNorm(n_embd)
         self.ln2 = nn.LayerNorm(n_embd)
     def forward(self,x):
@@ -103,13 +110,13 @@ class Block(nn.Module):
         return x
 #model
 class nanoModel(nn.Module):
-    def __init__(self,vocab_size,n_embd,block_size,num_heads,hidden_size,n_layer,dropout,rank=8):
+    def __init__(self, vocab_size, n_embd, block_size, num_heads, hidden_size, n_layer, dropout, rank=16, dn_pos='out'):
         super().__init__()
         self.block_size = block_size
         self.token_embedding_table = nn.Embedding(vocab_size,n_embd) 
         self.position_embedding_table = nn.Embedding(block_size,n_embd)
         #主体
-        self.blocks = nn.Sequential(*[Block(n_embd,num_heads,hidden_size,dropout,block_size,rank) for _ in range(n_layer)]) 
+        self.blocks = nn.Sequential(*[Block(n_embd, num_heads, hidden_size, dropout, block_size, rank=rank, dn_pos=dn_pos) for _ in range(n_layer)]) 
         #初始化词义矩阵
         nn.init.normal_(self.token_embedding_table.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.position_embedding_table.weight, mean=0.0, std=0.02)

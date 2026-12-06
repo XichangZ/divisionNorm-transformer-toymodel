@@ -3,6 +3,8 @@ After learning the nanoGPT taught by Karpathy,I tried to understand the function
 ## Conclusion
 When mixing ReLU in the hidden layers with DN in the normal layers, the BPC (Bits Per Character) is slightly lower than that of a conventional FFN (by approximately 0.02), while the computational speed remains virtually unchanged.
 Applying DN concurrently across both the T (sequence) and C (channel) dimensions in the hidden layers can completely replace non-linear activations (ReLU/GELU). However, this comes at the cost of reduced computational speed.
+
+**Update (2026-12-06):** Today, we refactored our experiments and found that operations along the $C$ dimension have minimal impact on the final validation loss once GELU is already present. The effectiveness of combining Divisive Normalization (DN) with the FFN stems primarily from causal operations along the $T$ dimension—an insight that has deepened my understanding of the Transformer architecture, which I detail in Section 3. However, does this mean operations along the $C$ dimension are completely useless? I noticed that $C$-dimension coupling actually serves a role functionally similar to nonlinear activation functions. Subsequent SVD and ablation experiments supported this intuition, and there is good reason to believe its benefits will become more pronounced when trained on larger corpora.
 ## Limitation
 Given that the excessive memory usage and slow backpropagation of the DN part have not yet been addressed, this conclusion is clearly meaningless for the real-world industry. I will try my best to address this in the future.
 
@@ -14,6 +16,8 @@ The main limitations come from two aspects:
 2.VRAM Constraints: The other limitation is GPU memory (VRAM). The current implementation of DN is extremely memory-intensive, which is the primary reason I couldn't push forward with more experiments.The memory overhead is primarily caused by the explicit computation of statistics across both the T and C dimensions, which prevents PyTorch from fusing the operations and creates large intermediate tensors.
 
 Perhaps after learning more related knowledge in the future, I will return to improve this project. Although this finding is relatively trivial, it is my first research exploration project, and it has brought me immense joy and personal growth.
+
+**Update (2026-12-06):** In fact, I found today that the DN layer itself does not introduce excessive VRAM overhead (+354 MB at the FFN output), and there is still room for further optimization through kernel fusion. Today, I also learned about FlashAttention (`F.scaled_dot_product_attention`) and `bfloat16` mixed-precision training, and rewrote the underlying model code using both techniques. This drastically accelerated training speed (2.82× faster and 56% less peak VRAM), enabling me to run far more experimental iterations within a limited timeframe.
 ## 0.Talk about LN
 What does LN do?In my opinion,LN aggregates all information across the feature (channel) dimension, which introduces a certain degree of noise to some extent, thereby enhancing the model's attention mechanism and generalization capability.But, the network cann't decide which features to be aggregated,that's why I was hooked by DN for almost a month.  
 ## 1 the formula in biology
@@ -40,39 +44,73 @@ Update: After adding the operation on the C dimension, I forgot about the change
 
 So, regarding this smoothing part, there are actually quite a few experiments I haven't tried yet.
 
+**Update (2026-12-06):** In a standard Transformer, self-attention mixes information along the $T$ (sequence) dimension, while the FFN only performs token-wise nonlinear transformations along the $C$ (channel) dimension, creating a natural separation. Integrating DN into the FFN breaks this isolation by giving the FFN a local receptive field along the temporal ($T$) dimension, thereby strengthening the network's representational capacity. As for operations along the $C$ dimension, SVD inspection revealed that when GELU is present they behave more like standard normalization—the network autonomously collapses $UV^\top$ into an operation that functions almost exclusively like a rank-1 matrix (global RMS energy pooling). I attribute this to the fact that the intended nonlinear functionality along the $C$ dimension is already fulfilled by GELU. Consequently, I replaced the GELU activation inside the FFN with DN (`Linear → DN → Linear`) and observed faster fitting, stronger early-stage validation loss (through step 2,500), and lower training loss, albeit with heavier overfitting on this small corpus—a phenomenon I expect can be mitigated by scaling up the training corpus.
+
 ## 4 Experiments
 
-### Parameter-matched comparison (3 seeds, paired)
+All runs below are trained for 7,001 steps on the Shakespeare corpus (1.8M tokens, 3,000-token BPE) with 3 paired seeds (`547338`, `547457`, `479337`), isolated RNG streams for init / train / fixed 50-batch eval, fused QKV + `F.scaled_dot_product_attention`, `bfloat16` mixed precision, and `AdamW(fused=True)` on an RTX 5060 Laptop (8 GB).
 
-| | best val | BPC | params |
-|---|---|---|---|
-| with DN (hidden 1536) | 3.904 ± 0.023 | 1.817 | 13,271,736 |
-| GELU FFN (hidden 1585) | 3.955 ± 0.019 | 1.840 | 13,272,030 |
-| **paired Δ** | **−0.051 ± 0.006** | **−0.024** | 0.002% |
+### Parameter-matched 4-arm ablation (3 seeds, paired)
+
+| Arm (`--exp`) | FFN structure | Effective params | Final val (@7000) | Best val | Paired Δ vs. base (final, 95% CI) | Δ BPC | Train (@7000) | Speed (ms/step) | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `base` | `Linear → GELU → Linear` (`H=1560`) | 13,154,376 | 3.9529 ± 0.0223 | 3.9526 ± 0.0223 | — | — | 2.9057 | ~89.5 | 2.20 GB |
+| **`dn_r0`** | `GELU FFN + DN(384, r=0)` (`H=1536`) | **13,082,808** | **3.9089 ± 0.0175** | **3.9062 ± 0.0179** | **−0.0440 ± 0.0154** | **−0.0205** | 2.6778 | ~117.4 | 2.55 GB |
+| `dn_r1` | `GELU FFN + DN(384, r=1)` (`H=1536`) | 13,087,416 | 3.9115 ± 0.0179 | 3.9110 ± 0.0182 | −0.0414 ± 0.0531 | −0.0193 | 2.6816 | ~118.5 | 2.55 GB |
+| `pure_dn` | `Linear → DN(1464, r=16) → Linear` (no GELU) | 13,141,848 | 4.0120 ± 0.0323 | 3.9965 ± 0.0284 | +0.0591 ± 0.0499 | +0.0275 | **2.6043** | ~215.2 | 3.25 GB |
+
+*(Single-seed reference on seed `547338`: `dn_r16` achieves final val `3.9004` / best `3.8991`, nearly identical to `dn_r0` `3.9045` and `dn_r1` `3.8928`.)*
 
 ![Paired comparison](figures/fig_paired_diff.png)
 
-Per-seed differences: −0.045 / −0.054 / −0.053 (all same sign), 95% CI ±0.013.
+Per-seed paired differences vs. `base` (final @7000):
+- **`dn_r0` (T-only causal DN)**: `−0.0479 / −0.0369 / −0.0473` (3/3 win, σ = 0.0062). Using **72k fewer parameters** than `base`, temporal causal DN alone accounts for the entire reliable gain.
+- **`dn_r1` (T + Rank-1 C-coupling)**: `−0.0596 / −0.0179 / −0.0468` (3/3 win, σ = 0.0214). Adding Rank-1 C-coupling does not significantly improve mean val over `dn_r0` (`+0.0026 ± 0.0384`) and adds seed variance, though it consistently halves temporal kernel sign flips.
+- **`pure_dn` (replacing GELU completely)**: `+0.0362 / +0.0677 / +0.0735`. Notably, `pure_dn` **leads `base` across all 3 seeds for the first 2,500 steps** (by `0.05–0.14` nats) and reaches the **lowest training loss (`2.604`)**, showing strong nonlinear capacity without any GELU/ReLU—but overfits earlier once the small 1.8M-token corpus repeats.
 
 ![Validation loss](figures/fig_val_curves.png)
 
-### Why the initialization of β matters
+### Operating point, β trajectories, and T/C interaction
 
-With β = −1 the operating point sits on the peak of g(D), where dg/dD = 0,
-so β barely moves (Δβ = 0.03 over 5000 steps). Initializing at β = −0.5
-moves it to a region with slope ≈ 0.4, and β then converges to ≈ −0.57
-across all seeds.
+With `β = −1.0`, the operating point sits on the peak of `g(D) = D / (D² + 1)` where `dg/dD = 0`, so `β` barely moves (`Δβ ≈ 0.03` over 5,000 steps). Initializing at `β = −0.5` moves the layer to a region with slope `0.48`; across all 3 seeds, `β` converges smoothly to `≈ −0.68` (`FFN + DN`, slope `0.25`) or `≈ −0.55` (`Pure DN`, slope `0.41`).
+
+Meanwhile, the right panel shows a clean division of labor between the T and C axes: without C-coupling (`dn_r0`), **13.5%** of temporal kernels flip sign during training; adding just a single channel rank (`dn_r1`) cuts kernel flips in half to **6.4%**, and full `r=16` (`pure_dn`) keeps flips at **2.9%**.
 
 ![Gain curve](figures/fig_gain_curve.png)
-![β trajectories](figures/fig_beta.png)
+![β and kernel flip trajectories](figures/fig_beta.png)
 
-### Limitations
+### SVD spectral evidence: Rank-1 collapse vs. nonlinear takeover
 
-DN improves both fit and generalization, but the train/val gap grows
-(1.19 vs 1.05). Single dataset (Shakespeare, 1.8M tokens), 13M parameters,
-hidden width not matched (1536 vs 1585). Scaling behaviour untested.
+Decomposing the learned low-rank coupling matrix `W = UVᵀ` reveals a sharp functional contrast depending on whether GELU is present:
+- **With GELU (`dim=384`)**: `W = UVᵀ` collapses almost to **Rank-1** (`79%–97%` of spectral energy in the top singular value across layers). Its top singular vector `v₁` aligns strongly with the all-ones vector (`cos(v₁, 1) = +0.43 ~ +0.75`), meaning the network effectively rediscovers global channel-wise RMS energy pooling.
+- **Without GELU (`Pure DN, dim=1464`)**: Removing GELU forces `UVᵀ` to take over cross-channel nonlinear interaction—effective rank jumps to **`10.5–12.4 / 16`** across all 6 layers.
+
+![SVD rank spectrum](figures/fig_svd_rank.png)
+
+### Fit vs. generalization & Limitations
+
+DN increases effective model capacity: all DN variants push training loss substantially lower than `base`, widening the train/val gap (`1.05 → 1.23 → 1.41`). Main limitations: single small dataset (Shakespeare, 1.8M tokens), 13M parameter scale, and `pure_dn` incurs a ~2.4× step-time overhead without custom fused GPU kernels. Testing `pure_dn` in a large-corpus, non-repeating regime (where higher capacity does not turn into memorization) remains future work.
 
 ![Fit vs generalization](figures/fig_gap.png)
+
+### Engineering speedup & reproduction
+
+Refactoring the naive 8-head Python loop + FP32 training to fused QKV + `F.scaled_dot_product_attention` + `bfloat16` autocast + `AdamW(fused=True)` cut training time by **2.8×** and peak VRAM by **56%** on RTX 5060 (8 GB):
+
+| Optimization step (with DN) | Speed (ms/step) | Peak VRAM |
+|---|---:|---:|
+| Baseline (8-head loop + FP32) | 309.6 | 5,901 MB |
+| + Fused QKV & SDPA (FP32) | 244.7 | 4,150 MB |
+| + `bfloat16` mixed precision | 124.1 | 2,825 MB |
+| + Fix `β` fp32 upcast & `fused AdamW` | **109.9** *(train-only)* | **2,612 MB** |
+
+![GPU speed and VRAM](figures/fig_perf.png)
+
+To reproduce any arm and regenerate figures:
+```bash
+python DNtrain.py --seed 547338 --exp dn_r0 --append-log data/datas.txt
+python make_figs.py en
+```
 
 ## 5 thanks for my AI
 Without AI, I wouldn't have had such a joyful time exploring. Most of the code in this repo inherits from my previous project, nanoGPT. The core DN code is handwritten by me, the code for tracking experimental data was written by my AI, and honestly, most of this README's translation was also produced by AI.
