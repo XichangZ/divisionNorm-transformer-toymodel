@@ -1,7 +1,7 @@
 # My first exploration
 
 This is an exploration that very likely has no real-world practical value. After learning the nanoGPT taught by Karpathy, I tried to understand the functions of Norms in my mindset. In this period, I found a kind of Norm in biology. I learned about it, and I found that this Norm is really fit to my mindset—each design should have some meanings in philosophy. After multiple updates and iterations, today I organized all of my findings and learning process into a new README.
-The codes for 157M model experiment is in(https://github.com/XichangZpost-train-learning)
+The codes for 157M model experiment is in(https://github.com/XichangZ/post-train-learning)
 
 ## Conclusion
 
